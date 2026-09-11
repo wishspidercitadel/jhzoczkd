@@ -25,12 +25,17 @@ import {
 import { useEffect, useRef, useState } from "react";
 import {
   CHAT_MEDIA,
+  CHAT_LIMITS,
   GREETING,
   type ChatMessage,
   type ChatStyle,
 } from "@/lib/chat";
 import { messageTextParts } from "@/lib/message-text";
-import { parseHistory, serializeHistory, STORAGE_KEY } from "@/lib/history";
+import {
+  loadConversation,
+  saveConversation,
+  clearConversation,
+} from "@/lib/conversation-store";
 import { Crest } from "./crest";
 import { SoundToggle } from "./experience-provider";
 
@@ -70,14 +75,6 @@ const makeMessage = (
   ...(image ? { image } : {}),
 });
 const newGreeting = () => makeMessage("assistant", greeting);
-
-function readHistory(): ChatMessage[] | null {
-  try {
-    return parseHistory(localStorage.getItem(STORAGE_KEY));
-  } catch {
-    return null;
-  }
-}
 
 const conversationStyles: { value: ChatStyle; label: string }[] = [
   { value: "natural", label: "Как пойдёт" },
@@ -136,6 +133,7 @@ export function Messenger() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [storageWarning, setStorageWarning] = useState(false);
+  const canPersist = useRef(false);
   const [mode, setMode] = useState<"live" | "demo" | "offline" | "loading">(
     "loading",
   );
@@ -213,8 +211,12 @@ export function Messenger() {
   }, [needsDisclosure, mode]);
 
   useEffect(() => {
-    const id = requestAnimationFrame(() => {
-      setMessages(readHistory() || [newGreeting()]);
+    let active = true;
+    void loadConversation().then((result) => {
+      if (!active) return;
+      canPersist.current = result.canSave;
+      setMessages(result.messages || [newGreeting()]);
+      setStorageWarning(result.warning);
       setReady(true);
     });
     const controller = new AbortController();
@@ -232,19 +234,27 @@ export function Messenger() {
         if (!controller.signal.aborted) setMode("offline");
       });
     return () => {
-      cancelAnimationFrame(id);
+      active = false;
       controller.abort();
       abort.current?.abort();
     };
   }, []);
 
   useEffect(() => {
-    if (!ready || busy || messages.at(-1)?.role !== "assistant") return;
-    try {
-      localStorage.setItem(STORAGE_KEY, serializeHistory(messages));
-    } catch {
-      queueMicrotask(() => setStorageWarning(true));
-    }
+    if (
+      !ready ||
+      busy ||
+      !canPersist.current ||
+      messages.at(-1)?.role !== "assistant"
+    )
+      return;
+    let active = true;
+    void saveConversation(messages).then((result) => {
+      if (active) setStorageWarning(result.warning);
+    });
+    return () => {
+      active = false;
+    };
   }, [messages, ready, busy]);
 
   useEffect(() => {
@@ -326,9 +336,16 @@ export function Messenger() {
       (requestImage && !imageGeneration)
     )
       return;
-    if (messages.length >= 149) {
+    if (
+      messages.length + 1 > CHAT_LIMITS.messages ||
+      messages.reduce(
+        (total, message) =>
+          total + message.content.length + (message.image?.alt.length || 0),
+        text.length,
+      ) > CHAT_LIMITS.totalCharacters
+    ) {
       setError(
-        "Этот разговор достиг предела контекста. Сохрани его через меню и начни новый диалог.",
+        "Переписка достигла технического лимита, но ничего не удалено. Сохрани её через меню перед новой беседой.",
       );
       return;
     }
@@ -344,14 +361,20 @@ export function Messenger() {
     atBottom.current = true;
     const controller = new AbortController();
     abort.current = controller;
-    const timeout = setTimeout(() => controller.abort("timeout"), 150000);
+    const timeout = setTimeout(() => controller.abort("timeout"), 180000);
     try {
       const response = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: controller.signal,
         body: JSON.stringify({
-          messages: next.map(({ role, content }) => ({ role, content })),
+          messages: next.map(({ role, content, image }) => ({
+            role,
+            content,
+            ...(role === "assistant" && image?.alt.trim()
+              ? { imageDescription: image.alt.slice(0, 800) }
+              : {}),
+          })),
           invitation: selectedInvitation,
           style,
           expectedMode: mode,
@@ -421,11 +444,10 @@ export function Messenger() {
     setQuery("");
     setSearchOpen(false);
     setMenu(null);
-    try {
-      localStorage.removeItem(STORAGE_KEY);
-    } catch {
-      setStorageWarning(true);
-    }
+    canPersist.current = true;
+    void clearConversation().then((result) =>
+      setStorageWarning(result.warning),
+    );
     clearDialog.current?.close();
     composer.current?.focus();
   }
@@ -838,7 +860,7 @@ export function Messenger() {
               <Info size={14} />
               <span>
                 {error ||
-                  "Браузер не сохраняет историю. Скачай переписку через меню перед закрытием."}
+                  "Не всё удалось восстановить или сохранить в браузере. Скачай переписку и важные изображения перед закрытием."}
               </span>
               <button
                 className="icon-button"
@@ -1068,7 +1090,7 @@ export function Messenger() {
         </p>
         <p>
           {imageGeneration
-            ? "Новые портреты создаются по запросу и могут отличаться от канона. Созданные иллюстрации доступны до закрытия страницы: сохраняй их отдельно через просмотр изображения."
+            ? "Новые портреты создаются по запросу и могут отличаться от канона. Переписка и иллюстрации сохраняются в этом браузере, если доступно хранилище. Важные изображения можно скачать отдельно."
             : "Создание новых портретов сейчас недоступно. Галерея содержит готовые изображения, а не новые фото по твоему запросу."}
         </p>
         <p>

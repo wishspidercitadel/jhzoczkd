@@ -1,6 +1,7 @@
 // Server entry point: only the route imports this module. Never expose its configuration to clients.
 import {
   CHAT_MEDIA,
+  CHAT_LIMITS,
   CHAT_STYLES,
   type ChatImage,
   type ChatStyle,
@@ -11,16 +12,23 @@ import {
   scriptedText,
   SYSTEM_PROMPT,
   STYLE_DIRECTIONS,
+  requestedStyle,
 } from "./geto-persona";
 import {
   imageIntent,
   chooseMedia,
   portraitDirection,
   customPortraitRequested,
+  imageDeclined,
+  portraitAlt,
 } from "./geto-media";
 export { imageIntent, chooseMedia, portraitDirection } from "./geto-media";
 
-type Turn = { role: "user" | "assistant"; content: string };
+type Turn = {
+  role: "user" | "assistant";
+  content: string;
+  imageDescription?: string;
+};
 type Invitation = "path" | "power" | "truth";
 export type ChatInput = {
   messages: Turn[];
@@ -37,16 +45,14 @@ export type ChatResult = {
 type Environment = Record<string, string | undefined>;
 
 export const LIMITS = {
-  messages: 150,
-  messageCharacters: 6_000,
-  totalCharacters: 100_000,
-  requestBytes: 700_000,
+  ...CHAT_LIMITS,
+  requestBytes: 2_600_000,
   providerTextBytes: 100_000,
   imageBase64Characters: 8 * 1024 * 1024,
   providerImageBytes: 9 * 1024 * 1024,
   bodyTimeoutMs: 5_000,
   chatTimeoutMs: 20_000,
-  imageTimeoutMs: 45_000,
+  imageTimeoutMs: 120_000,
 } as const;
 
 export class ChatError extends Error {
@@ -71,7 +77,7 @@ export function validateChatInput(value: unknown): ChatInput {
   if (value.messages.length === 0 || value.messages.length > LIMITS.messages) {
     throw new ChatError(
       400,
-      "История должна содержать от 1 до 150 сообщений. Начните новую беседу, если достигнут предел.",
+      `В запросе должно быть от 1 до ${LIMITS.messages} сообщений. История не обрезана: сохрани её через меню перед новой беседой.`,
     );
   }
   if (
@@ -127,14 +133,32 @@ export function validateChatInput(value: unknown): ChatInput {
         "Реплики пользователя и персонажа должны чередоваться.",
       );
     }
+    if (
+      message.imageDescription !== undefined &&
+      (message.role !== "assistant" ||
+        typeof message.imageDescription !== "string" ||
+        !message.imageDescription.trim() ||
+        message.imageDescription.length > 800)
+    )
+      throw new ChatError(400, "Некорректное описание вложения.");
     previousRole = message.role;
-    total += message.content.length;
-    return { role: message.role, content: message.content };
+    total +=
+      message.content.length +
+      (typeof message.imageDescription === "string"
+        ? message.imageDescription.length
+        : 0);
+    return {
+      role: message.role,
+      content: message.content,
+      ...(message.imageDescription !== undefined
+        ? { imageDescription: message.imageDescription as string }
+        : {}),
+    };
   });
   if (total > LIMITS.totalCharacters) {
     throw new ChatError(
       413,
-      "История превышает 100 000 символов. Начните новую беседу: сообщения не обрезаются автоматически.",
+      "История превышает 400 000 символов. Она не обрезана: сохрани переписку через меню перед новой беседой.",
     );
   }
   if (messages.at(-1)?.role !== "user") {
@@ -171,7 +195,11 @@ export class RateLimiter {
     return this.clients.size;
   }
 
-  consume(client: string, image: boolean, now = Date.now()): void {
+  consumeImage(client: string, now = Date.now()): void {
+    this.consume(client, true, now, false);
+  }
+
+  consume(client: string, image: boolean, now = Date.now(), chat = true): void {
     for (const [key, entry] of this.clients) {
       if (now - entry.seen >= 600_000) this.clients.delete(key);
     }
@@ -193,7 +221,7 @@ export class RateLimiter {
     entry.seen = now;
     this.clients.delete(client);
     this.clients.set(client, entry);
-    if (entry.chat.count >= 20) {
+    if (chat && entry.chat.count >= 20) {
       throw new ChatError(
         429,
         "Слишком много реплик. Подождите немного перед следующим сообщением.",
@@ -207,7 +235,7 @@ export class RateLimiter {
         Math.max(1, Math.ceil((entry.image.start + 600_000 - now) / 1000)),
       );
     }
-    entry.chat.count++;
+    if (chat) entry.chat.count++;
     if (image) entry.image.count++;
   }
 }
@@ -224,8 +252,11 @@ export function demoReply(input: ChatInput): ChatResult {
     return {
       text:
         chooseMedia(input) === "portrait"
-          ? "Столько любопытства. Хорошо, взгляни. Только не отвлекайся от разговора надолго."
-          : "Здесь обычно тише. Думаю, тебе понравится.",
+          ? ["Ладно, держи.", "У тебя хороший вкус.", "Так лучше?"][
+              input.messages.filter((turn) => turn.role === "assistant")
+                .length % 3
+            ]
+          : "Держи. Здесь тихо.",
       image: CHAT_MEDIA[chooseMedia(input)],
       mode: "demo",
     };
@@ -426,6 +457,7 @@ export async function liveReply(
   settings: ReturnType<typeof config>,
   fetcher: Fetch,
   signal: AbortSignal,
+  beforeImage: () => void = () => undefined,
 ): Promise<ChatResult> {
   if (!settings.key) throw new ChatError(503, "Сервис ИИ не настроен.");
   const boundary = boundaryReply(input);
@@ -444,9 +476,14 @@ export async function liveReply(
       messages: [
         {
           role: "system",
-          content: `${SYSTEM_PROMPT}\nСтиль: ${STYLE_DIRECTIONS[input.style || "natural"]}\nНачальная тема: ${input.invitation || "свободный разговор"}. Запрошено изображение: ${wantsImage ? "да" : "нет"}.`,
+          content: `${SYSTEM_PROMPT}\nСтиль: ${STYLE_DIRECTIONS[requestedStyle(input)]}\nНачальная тема: ${input.invitation || "свободный разговор"}. Подсказка приложения о запросе изображения: ${wantsImage ? "похож на запрос" : "явного запроса не найдено"}; проверь смысл сам по истории. ${settings.images ? "Генерация новых портретов доступна." : "Доступна только готовая галерея: обычный портрет, храм, дух. Новые варианты недоступны, не обещай их создание."}`,
         },
-        ...input.messages,
+        ...input.messages.map(({ role, content, imageDescription }) => ({
+          role,
+          content: imageDescription
+            ? `${content}\n[Прикреплённая иллюстрация: ${imageDescription}]`
+            : content,
+        })),
       ],
       max_completion_tokens: 1400,
       response_format: {
@@ -509,16 +546,22 @@ export async function liveReply(
   }
   let image: ChatImage | undefined;
   const text = parsed.text.trim();
-  if (wantsImage && parsed.image !== null && settings.images) {
-    const theme = chooseMedia(input);
+  const attachImage =
+    parsed.image !== null &&
+    !imageDeclined(input.messages.at(-1)!.content) &&
+    !identityQuestion(input.messages.at(-1)!.content);
+  const portraitInput = { ...input, requestImage: true };
+  if (attachImage && settings.images) {
+    beforeImage();
+    const theme = parsed.image;
     const generated = await providerJson(
       "images/generations",
       {
         model: "gpt-image-1",
-        prompt: `High-quality atmospheric anime portrait of adult Suguru Geto, age 27, long black hair half tied in a bun, cinematic violet and amber light. ${portraitDirection(input)} ${theme === "shrine" ? "A quiet Japanese shrine at dusk behind him." : theme === "spirit" ? "Abstract violet cursed spirit energy swirling behind him." : "Elegant dark background with drifting incense."} Nonsexual, adult only, no genital nudity, no erotic framing, no gore, no hateful imagery, no text or watermark. Unofficial fan art.`,
+        prompt: `High-quality atmospheric anime portrait of adult Suguru Geto, age 27, long black hair half tied in a bun. ${portraitDirection(portraitInput)} ${theme === "shrine" ? "Override the background with a quiet Japanese shrine at dusk." : theme === "spirit" ? "Abstract violet cursed spirit energy swirling behind him." : ""} Nonsexual, adult only, no genital nudity, no erotic framing, no gore, no hateful imagery, no text or watermark. Unofficial fan art.`,
         n: 1,
         size: "1024x1024",
-        quality: "low",
+        quality: "high",
         output_format: "png",
       },
       settings.key,
@@ -550,10 +593,15 @@ export async function liveReply(
     }
     image = {
       src: `data:image/png;base64,${base64}`,
-      alt: "Сугуру Гето · авторская иллюстрация",
+      alt: `${portraitAlt(portraitInput)}${theme === "shrine" ? " На фоне храма." : theme === "spirit" ? " С проклятой энергией." : ""}`,
     };
-  } else if (wantsImage && parsed.image !== null) {
-    image = CHAT_MEDIA[chooseMedia(input)];
+  } else if (attachImage) {
+    if (customPortraitRequested(input))
+      return {
+        text: "Такого кадра пока нет. Могу скинуть обычный портрет.",
+        mode: "live",
+      };
+    image = CHAT_MEDIA[parsed.image as keyof typeof CHAT_MEDIA];
   }
   if (text.length > LIMITS.messageCharacters)
     throw new ChatError(
@@ -668,17 +716,18 @@ export function createChatHandlers(
           request.headers.get("x-forwarded-for")?.split(",")[0].trim() ||
           "unknown"
         ).slice(0, 128);
-        limiter.consume(
-          client,
-          settings.images && imageIntent(input),
-          dependencies.now?.() ?? Date.now(),
-        );
+        limiter.consume(client, false, dependencies.now?.() ?? Date.now());
         const result = settings.key
           ? await liveReply(
               input,
               settings,
               dependencies.fetch || globalThis.fetch,
               request.signal,
+              () =>
+                limiter.consumeImage(
+                  client,
+                  dependencies.now?.() ?? Date.now(),
+                ),
             )
           : demoReply(input);
         return json(result);

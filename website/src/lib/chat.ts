@@ -1,6 +1,12 @@
 export const CHAT_STYLES = ["natural", "banter", "flirt", "roleplay"] as const;
 export type ChatStyle = (typeof CHAT_STYLES)[number];
 
+export const CHAT_LIMITS = {
+  messages: 4_000,
+  messageCharacters: 6_000,
+  totalCharacters: 400_000,
+} as const;
+
 export type ChatImage = { src: string; alt: string };
 
 export type ChatMessage = {

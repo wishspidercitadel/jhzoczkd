@@ -102,24 +102,24 @@ test("rejects malformed input, roles, fields and nonalternating conversations", 
 });
 
 test("rejects history limits instead of silently truncating", () => {
-  const messages = Array.from({ length: 151 }, (_, i) =>
+  const messages = Array.from({ length: LIMITS.messages + 1 }, (_, i) =>
     i % 2 ? assistant() : user(),
   );
   statusError({ messages }, 400);
   assert.equal(
     validateChatInput({ messages: messages.slice(1) }).messages.length,
-    150,
+    LIMITS.messages,
   );
-  const large = Array.from({ length: 17 }, (_, i) =>
+  const large = Array.from({ length: 67 }, (_, i) =>
     i % 2 ? assistant("x".repeat(6000)) : user("x".repeat(6000)),
   );
   statusError({ messages: large }, 413);
-  large[16].content = "x".repeat(4000);
+  large[66].content = "x".repeat(4000);
   assert.equal(
     validateChatInput({ messages: large })
       .messages.map((turn) => turn.content)
       .join("").length,
-    100_000,
+    LIMITS.totalCharacters,
   );
 });
 
@@ -416,7 +416,9 @@ test("image quota is independent, bounded and failed attempts count", async () =
     now: () => now,
     fetch: async () => {
       calls++;
-      return new Response("no", { status: 500 });
+      return calls % 2
+        ? completion({ text: "Держи.", image: "portrait" })
+        : new Response("no", { status: 500 });
     },
   });
   for (let i = 0; i < 3; i++)
@@ -427,7 +429,7 @@ test("image quota is independent, bounded and failed attempts count", async () =
   const limited = await api.POST(request({ ...input(), requestImage: true }));
   assert.equal(limited.status, 429);
   assert.equal(limited.headers.get("retry-after"), "600");
-  assert.equal(calls, 3);
+  assert.equal(calls, 7);
   assert.equal((await api.POST(request())).status, 502);
   now = 600_000;
   assert.equal(
@@ -482,7 +484,7 @@ test("opt-in image generation uses fixed safe prompt and bounded PNG data URL", 
       const payload = JSON.parse(init?.body as string);
       assert.equal(payload.model, "gpt-image-1");
       assert.equal(payload.size, "1024x1024");
-      assert.equal(payload.quality, "low");
+      assert.equal(payload.quality, "high");
       assert.equal(payload.n, 1);
       assert.equal(payload.output_format, "png");
       assert.match(payload.prompt, /adult Suguru Geto, age 27/);
